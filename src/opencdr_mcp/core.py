@@ -1,23 +1,30 @@
-"""Request-scoped IAM Core target using the same bounded SigV4 transport as Fleet."""
+"""Standalone IAM Core operations through the Deploy client."""
 
-from .fleet import FleetClient, FleetConnection, FleetError
+from opencdr_deploy.core_api import CoreAPI
+
+from .fleet import FleetConnection, FleetError, iam_errors, request_path
 
 
 class CoreTarget:
     def __init__(self, config):
-        identity = config.get("deployment", {})
-        if set(identity) != {"account_id", "home_region", "stage"}:
+        identity = config.get("deployment")
+        if not isinstance(identity, dict) or set(identity) != {
+            "account_id",
+            "home_region",
+            "stage",
+        }:
             raise FleetError("IAM Core requires account_id, home_region and stage")
         connection = FleetConnection(
-            config["url"],
+            config.get("url", ""),
             config.get("aws_profile", ""),
             identity["account_id"],
             identity["home_region"],
             identity["stage"],
             identity=config.get("identity"),
         )
+        connection.validate()
         access = config.get("access", "operator")
-        if access not in {
+        if not isinstance(access, str) or access not in {
             "observer",
             "delivery",
             "triage",
@@ -26,30 +33,34 @@ class CoreTarget:
             "administrator",
         }:
             raise FleetError("Invalid Core management access")
-        self.client = FleetClient(connection)
-        self.client.path_prefix = "/"
-        self.client.base_url = connection.url.rstrip("/") + "/management/" + access
-        self.identity = identity
+        self.connection = connection
+        self.identity = dict(identity)
         self.report = None
+        with iam_errors():
+            self.client = CoreAPI(
+                {
+                    "url": connection.url,
+                    "deployment": self.identity,
+                    "aws_profile": connection.aws_profile,
+                    "access": access,
+                    "identity": dict(connection.identity) if connection.identity else None,
+                }
+            )
 
     def verify(self):
-        code, report = self.client.request("GET", "/status")
-        if (
-            code != 200
-            or not isinstance(report, dict)
-            or report.get("product") != "OpenCDR Core"
-            or report.get("deployment") != self.identity
-            or str(report.get("management_contract_version", "")).split(".")[0] != "2"
-            or not report.get("capabilities", {}).get("iam_management")
-        ):
-            raise FleetError("Core identity or IAM contract mismatch; no operation sent")
-        self.report = report
+        self.report = None
+        with iam_errors():
+            try:
+                self.report = self.client.verify()
+            except AttributeError as error:
+                raise FleetError("Invalid Core capability report") from error
+        return self.report
 
     def request(self, method, path, **kwargs):
-        if path.startswith("//"):
-            raise FleetError("Invalid Core path")
+        if set(kwargs) - {"json", "params"}:
+            raise FleetError("Unsupported Core request options")
+        path = request_path(path, kwargs.get("params"), "/")
         if self.report is None:
             self.verify()
-        return self.client.request(
-            method, path, json_body=kwargs.get("json"), params=kwargs.get("params")
-        )
+        with iam_errors(method):
+            return self.client.request(method, path, kwargs.get("json"))

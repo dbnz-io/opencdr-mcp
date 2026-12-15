@@ -6,35 +6,15 @@ Run: opencdr-mcp  (stdio transport)
 Register with Claude Code:
   claude mcp add opencdr -- opencdr-mcp
 
-Configure direct Core access with OPENCDR_API_URL / OPENCDR_API_KEY, or set
-OPENCDR_CONNECTION_MODE=fleet and OPENCDR_FLEET_NAME for an IAM-authenticated
-Fleet Manager connection saved by opencdr-deploy. Fleet calls never fall back
-to direct Core credentials. Every Core tool then requires an explicit agent_id.
+Set OPENCDR_CORE_NAME to an adopted IAM Core, or use OPENCDR_CONFIG_FILE.
+Fleet mode uses OPENCDR_CONNECTION_MODE=fleet and OPENCDR_FLEET_NAME.
+IAM reads and writes use ocdr's management clients. Agent-specific Fleet calls
+need an explicit agent_id. Legacy Core API keys remain a migration option.
 
-Capability profiles (OPENCDR_MCP_PROFILE)
------------------------------------------
-This server exposes a reduced tool set depending on the profile it runs
-under. The profile controls *which tools an MCP client can discover/call*:
-
-  observer  (default) -- read-only: status, rules/lists read, signals &
-                         logs search, integrations/settings read, IR roles &
-                         actions read.
-  operator            -- observer + rules/lists, integrations, and settings
-                         writes.
-  responder           -- operator + IR-role management and IR-action rollback.
-  administrator       -- responder + fleet registry and broad forwarding tools.
-
-IMPORTANT: the profile is a client-side capability *reduction*, not the
-security boundary. Authorization is enforced by the OpenCDR API against the
-scopes encoded in the API key (read / rules / settings / ir_roles /
-ir_actions -- see src/handlers/api.py `_required_scope_for`). Run each
-profile with an API key whose scopes match the profile, so the MCP tool set
-and the backend enforcement agree. A responder profile pointed at a
-read-only key will simply get 403s from the API; an observer profile pointed
-at an all-scopes key still cannot mutate anything because the destructive
-tools are never registered. Fleet mode additionally enforces AWS IAM at the
-manager and registration/write-key permissions at Core. MCP profiles do not
-grant AWS permissions. Observer remains the default.
+OPENCDR_MCP_PROFILE limits discovery and calls. Observer is the default.
+Triage adds case handling, operator adds configuration changes, responder adds
+response controls, and administrator adds registry and maintenance operations.
+Use a matching least-privilege AWS profile. The API enforces actual access.
 """
 
 from __future__ import annotations
@@ -50,6 +30,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from . import client as opencdr
+from . import notification_tools, package_tools, release_tools
 from .fleet import (
     FleetClient,
     FleetConnection,
@@ -156,6 +137,7 @@ def _tool(
     fleet_only: bool = False,
     central: bool = False,
     core_only: bool = False,
+    local: bool = False,
 ) -> Callable[[Callable], Callable]:
     """Register a FastMCP tool only if the active profile grants `cap`.
 
@@ -169,15 +151,19 @@ def _tool(
         if core_only:
             _CORE_ONLY_TOOLS.add(fn.__name__)
         if not fleet_only:
-            fn.__doc__ = (fn.__doc__ or "") + (
-                "\n\nStandalone Core only; Fleet uses reviewed distribution jobs."
-                if core_only
-                else "\n\nIn fleet mode this tool uses the Fleet authority directly; "
-                "Core mode uses standalone Core."
-                if central or core_only
-                else "\n\nIn fleet mode, supply agent_id explicitly. "
-                "Core mode leaves agent_id unset."
-            )
+            if local:
+                scope = "Local files only. No Core or Fleet connection is needed."
+            elif core_only:
+                scope = "Standalone Core only. Fleet uses reviewed distribution jobs."
+            elif central:
+                scope = (
+                    "In fleet mode this tool uses the Fleet authority directly. "
+                    "Core mode uses standalone Core."
+                )
+            else:
+                scope = "In fleet mode, supply agent_id explicitly. In Core mode, omit it."
+            if not (fn.__doc__ or "").endswith(scope):
+                fn.__doc__ = (fn.__doc__ or "") + "\n\n" + scope
         # Stash for introspection/testing so the classification can be
         # asserted regardless of which profile happens to be active.
         fn._mcp_capability = cap  # type: ignore[attr-defined]
@@ -193,8 +179,10 @@ def _tool(
     return deco
 
 
-# Annotation presets. Every tool talks to the external OpenCDR API, so
-# openWorldHint is True everywhere.
+# Local catalogue tools read trusted files without contacting OpenCDR or GitHub.
+_LOCAL_READ = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
 _READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True
 )
@@ -217,6 +205,27 @@ _RELEASE = ToolAnnotations(
 # Each replay request enqueues a new analysis run.
 _REPLAY = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
+)
+
+
+# CLI-backed tools use the same discovery and authorization policy as existing tools.
+opencdr_releases_list = _tool(CAP_READ, annotations=_LOCAL_READ, local=True)(
+    release_tools.opencdr_releases_list
+)
+opencdr_detection_packages_catalog = _tool(CAP_READ, annotations=_LOCAL_READ, local=True)(
+    package_tools.opencdr_detection_packages_catalog
+)
+opencdr_detection_packages_status = _tool(CAP_READ, annotations=_READ_ONLY)(
+    package_tools.opencdr_detection_packages_status
+)
+opencdr_detection_packages_coverage = _tool(CAP_READ, annotations=_READ_ONLY)(
+    package_tools.opencdr_detection_packages_coverage
+)
+opencdr_notifications_list = _tool(CAP_MAINTENANCE, annotations=_READ_ONLY, central=True)(
+    notification_tools.opencdr_notifications_list
+)
+opencdr_notifications_guide = _tool(CAP_MAINTENANCE, annotations=_READ_ONLY, central=True)(
+    notification_tools.opencdr_notifications_guide
 )
 
 

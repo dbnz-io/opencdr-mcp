@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Test the exact public ocdr source until the SDK is on PyPI.
+# The publication workflow always resolves the declared dependency from PyPI.
+env:
+  OCDR_SDK: "opencdr-deploy @ https://github.com/dbnz-io/opencdr-deploy/archive/47a35b49a8dbb540376dc539eebe6f0c4194a5e8.tar.gz#sha256=010c2de9ef1be8d8ec4b9ac0c29f3b068304ce5764131f0fecab0e208926e029"
+
 jobs:
   test:
     strategy:
@@ -23,7 +28,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e '.[dev]'
+      - run: python -m pip install "$OCDR_SDK" -e '.[dev]'
       - run: ruff check .
       - run: pytest
 
@@ -42,9 +47,16 @@ jobs:
         shell: bash
         run: |
           python -m venv /tmp/opencdr-mcp-smoke
-          /tmp/opencdr-mcp-smoke/bin/pip install dist/*.whl
+          /tmp/opencdr-mcp-smoke/bin/pip install "$OCDR_SDK" dist/*.whl
+          /tmp/opencdr-mcp-smoke/bin/pip check
           cd /tmp
-          /tmp/opencdr-mcp-smoke/bin/python -c "from opencdr_mcp import server; assert 'opencdr_fleet_status' in server.allowed_tools('observer', 'fleet')"
+          /tmp/opencdr-mcp-smoke/bin/python - <<'PY'
+          from opencdr_mcp import server
+
+          assert "opencdr_detection_packages_status" in server.allowed_tools("observer")
+          assert "opencdr_fleet_status" in server.allowed_tools("observer", "fleet")
+          assert "opencdr_notifications_list" not in server.allowed_tools("observer")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-distributions

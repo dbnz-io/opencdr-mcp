@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import inspect
+import io
 import json
 import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from http.client import IncompleteRead
 from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
 import requests
 from botocore.credentials import Credentials
+from opencdr_deploy import fleet_api
 
 from opencdr_mcp import client, fleet, server
 
@@ -43,6 +46,13 @@ AGENT = {
     "settings_ids": ["global"],
     "integration_ids": [],
 }
+
+
+@pytest.fixture(autouse=True)
+def offline_profile(monkeypatch):
+    session = Mock()
+    session.get_credentials.return_value = Credentials("test-id", "secret", "session-token")
+    monkeypatch.setattr(fleet_api.boto3, "Session", Mock(return_value=session))
 
 
 @pytest.fixture
@@ -81,10 +91,16 @@ def envelope(agent, body, status=200, **fields):
 
 
 def test_core_tools_declare_single_agent_or_central_query_scope():
-    assert len(server._TOOL_CAPS) == 77
+    assert len(server._TOOL_CAPS) == 83
     for name in server._TOOL_CAPS:
         function = getattr(server, name)
+        if name in {"opencdr_detection_packages_catalog", "opencdr_releases_list"}:
+            assert "Local files only" in function.__doc__
+            assert "agent_id" not in inspect.signature(function).parameters
+            continue
         if name in {
+            "opencdr_notifications_list",
+            "opencdr_notifications_guide",
             "opencdr_case_extensions",
             "opencdr_case_extension_save",
             "opencdr_library_read",
@@ -137,7 +153,7 @@ def test_incomplete_fleet_config_does_not_use_ambient_core_secrets(fleet_config,
         server.opencdr_status(agent_id="member-prod")
 
 
-def test_saved_deploy_cli_fleet_is_consumed_without_cli_or_core_credentials(
+def test_saved_fleet_uses_deploy_registry_without_core_credentials(
     fleet_config,
     tmp_path,
     monkeypatch,
@@ -177,6 +193,24 @@ def test_unknown_named_fleet_does_not_use_inline_or_core_fallback(
     monkeypatch.setenv("OPENCDR_FLEET_NAME", "not-configured")
     with pytest.raises(fleet.FleetError, match="named fleet connection"):
         server.opencdr_status(agent_id="member-prod")
+
+
+def test_named_fleet_registry_must_pass_deploy_validation(tmp_path, monkeypatch):
+    path = tmp_path / "registry.json"
+    saved = {**CONFIG["fleet"], "api_url": CONFIG["fleet"]["url"], "security_profile": "invalid"}
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "deployments": {},
+                "fleet_managers": {"security-prod": saved},
+            }
+        )
+    )
+    monkeypatch.setenv("OPENCDR_DEPLOY_REGISTRY", str(path))
+    monkeypatch.setenv("OPENCDR_FLEET_NAME", "security-prod")
+    with pytest.raises(fleet.FleetError, match="named fleet connection"):
+        fleet.FleetConnection.from_config(CONFIG)
 
 
 def test_existing_core_methods_forward_parameters_body_and_revision(fleet_config, monkeypatch):
@@ -254,6 +288,7 @@ def test_unknown_forwarded_write_is_not_retried(fleet_config, monkeypatch):
         {"agent_id": "another"},
         {"status_code": 403},
         {"attempted": False},
+        {"body_omitted": True},
     ],
 )
 def test_invalid_or_unattempted_envelopes_fail_closed(connection, monkeypatch, change):
@@ -264,54 +299,100 @@ def test_invalid_or_unattempted_envelopes_fail_closed(connection, monkeypatch, c
         fleet.FleetTarget(connection, "member-prod").request("GET", "/status")
 
 
-class StreamResponse:
-    def __init__(self, body, status=200):
-        self.body = json.dumps(body).encode()
-        self.status_code = status
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def iter_content(self, _size):
-        yield self.body
+def response(data, code=200):
+    stream = io.BytesIO(data)
+    stream.code = code
+    return stream
 
 
 def test_fleet_http_uses_sigv4_session_token_and_never_core_keys(connection, monkeypatch):
     session = Mock()
     session.get_credentials.return_value = Credentials("AKIATEST", "secret", "session-token")
     factory = Mock(return_value=session)
-    monkeypatch.setattr(fleet.boto3, "Session", factory)
-    request = Mock(return_value=StreamResponse({"ok": True}))
-    monkeypatch.setattr(requests, "request", request)
-    fleet.FleetClient(connection).request(
+    monkeypatch.setattr(fleet_api.boto3, "Session", factory)
+    assert any(
+        isinstance(handler, fleet_api.NoRedirect)
+        for handler in fleet_api.open_request.__self__.handlers
+    )
+    request = Mock(return_value=response(b'{"ok": true}'))
+    monkeypatch.setattr(fleet_api, "open_request", request)
+    client = fleet.FleetClient(connection)
+    assert isinstance(client, fleet_api.FleetAPI)
+    assert client.request(
         "PUT", "/v1/agents/member-prod/api/rules/r1?rule_kind=signal", json_body={"expected_rev": 4}
-    )
+    ) == (200, {"ok": True})
     factory.assert_called_once_with(profile_name="fleet-reader", region_name="us-east-1")
-    args, kwargs = request.call_args
-    assert args == (
-        "PUT",
-        CONFIG["fleet"]["url"] + "/v1/agents/member-prod/api/rules/r1?rule_kind=signal",
+    (sent,) = request.call_args.args
+    assert sent.method == "PUT"
+    assert sent.full_url == (
+        CONFIG["fleet"]["url"] + "/v1/agents/member-prod/api/rules/r1?rule_kind=signal"
     )
-    headers = {key.lower(): value for key, value in kwargs["headers"].items()}
+    headers = {key.lower(): value for key, value in sent.headers.items()}
     assert "/us-east-1/execute-api/aws4_request" in headers["authorization"]
     assert headers["x-amz-security-token"] == "session-token"
     assert "x-api-key" not in headers
-    assert kwargs["allow_redirects"] is False
-    assert json.loads(kwargs["data"]) == {"expected_rev": 4}
+    assert json.loads(sent.data) == {"expected_rev": 4}
 
 
-def test_http_write_timeout_has_unknown_outcome_without_retry(connection, monkeypatch):
-    session = Mock()
-    session.get_credentials.return_value = Credentials("AKIATEST", "secret", "token")
-    monkeypatch.setattr(fleet.boto3, "Session", lambda **kw: session)
-    send = Mock(side_effect=requests.Timeout("timeout"))
-    monkeypatch.setattr(requests, "request", send)
+def test_shared_deploy_and_mcp_body_interfaces(connection, monkeypatch):
+    send = Mock(side_effect=[response(b"{}"), response(b"{}")])
+    monkeypatch.setattr(fleet_api, "open_request", send)
+    api = fleet.FleetClient(connection)
+    api.request("GET", "/v1/agents", None)
+    api.request("PUT", "/v1/agents/member", {"expected_rev": 3})
+    with pytest.raises(fleet.FleetError, match="single request body"):
+        api.request("PUT", "/v1/agents/member", {}, json_body={})
+    read, write = [call.args[0] for call in send.call_args_list]
+    assert read.data is None and read.method == "GET"
+    assert json.loads(write.data) == {"expected_rev": 3}
+
+
+def test_fleet_delete_preserves_query_after_status_check(connection, monkeypatch):
+    send = Mock(
+        side_effect=[
+            response(json.dumps(STATUS).encode()),
+            response(json.dumps(envelope("member-prod", {"deleted": True})[1]).encode()),
+        ]
+    )
+    monkeypatch.setattr(fleet_api, "open_request", send)
+    target = fleet.FleetTarget(connection, "member-prod")
+    assert target.request(
+        "DELETE", "/rules/a%2Fb?rule_kind=signal", params={"expected_rev": 3}
+    ) == (
+        200,
+        {"deleted": True},
+    )
+    probe, delete = [call.args[0] for call in send.call_args_list]
+    assert probe.method == "GET" and probe.full_url == connection.url + "/v1/status"
+    assert delete.method == "DELETE" and delete.data is None
+    assert delete.full_url == (
+        connection.url + "/v1/agents/member-prod/api/rules/a%2Fb?rule_kind=signal&expected_rev=3"
+    )
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timeout"), IncompleteRead(b"partial")])
+def test_http_write_timeout_has_unknown_outcome_without_retry(connection, monkeypatch, error):
+    send = Mock(side_effect=error)
+    monkeypatch.setattr(fleet_api, "open_request", send)
     with pytest.raises(fleet.FleetError, match="outcome is unknown"):
         fleet.FleetClient(connection).request("POST", "/v1/agents", json_body={})
     send.assert_called_once()
+
+
+def test_fleet_http_bounds_and_invalid_responses(connection, monkeypatch):
+    send = Mock(side_effect=[response(b"x" * 4_000_001), response(b"not json")])
+    monkeypatch.setattr(fleet_api, "open_request", send)
+    client = fleet.FleetClient(connection)
+    with pytest.raises(fleet.FleetError, match="2 MB"):
+        client.request("PUT", "/v1/agents", json_body={"too_big": "x" * 2_000_000})
+    with pytest.raises(fleet.FleetError, match="GET"):
+        client.request("GET", "/v1/agents", json_body={})
+    send.assert_not_called()
+    with pytest.raises(fleet.FleetError, match="4 MB"):
+        client.request("GET", "/v1/agents")
+    with pytest.raises(fleet.FleetError, match="invalid JSON"):
+        client.request("GET", "/v1/agents")
+    assert send.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -467,8 +548,35 @@ asyncio.run(main())"""
 
 def test_direct_mode_remains_available_and_rejects_fleet_selectors(fleet_config, monkeypatch):
     monkeypatch.setenv("OPENCDR_CONNECTION_MODE", "core")
-    monkeypatch.setattr(fleet.boto3, "Session", Mock(side_effect=AssertionError("AWS called")))
+    monkeypatch.setattr(fleet_api.boto3, "Session", Mock(side_effect=AssertionError("AWS called")))
     with pytest.raises(server.OpenCDRConfigError, match="requires fleet mode"):
         server.opencdr_status(agent_id="member-prod")
     with pytest.raises(server.OpenCDRConfigError, match="requires fleet connection"):
         server.opencdr_fleet_status()
+
+
+@pytest.mark.parametrize("case", ["duplicate", "unsafe", "misdirected", "ambiguous", "empty"])
+def test_fleet_name_cannot_silently_change_target_or_use_ambient_core(
+    fleet_config, tmp_path, monkeypatch, case
+):
+    path = tmp_path / "registry.json"
+    saved = {**CONFIG["fleet"], "api_url": CONFIG["fleet"]["url"]}
+    data = {"version": 1, "deployments": {}, "fleet_managers": {"one": saved}}
+    raw = json.dumps(data)
+    if case == "duplicate":
+        raw = raw.replace('"version": 1', '"version": 1, "version": 1')
+    path.write_text(raw)
+    path.chmod(0o622 if case == "unsafe" else 0o600)
+    monkeypatch.setenv("OPENCDR_DEPLOY_REGISTRY", str(path))
+    monkeypatch.setenv("OPENCDR_FLEET_NAME", "" if case == "empty" else "one")
+    if case == "misdirected":
+        monkeypatch.setenv(
+            "OPENCDR_FLEET_URL", "https://other.execute-api.us-east-1.amazonaws.com/prod"
+        )
+    if case == "ambiguous":
+        monkeypatch.setenv("OPENCDR_CONNECTION_MODE", "core")
+        with pytest.raises(ValueError, match="OPENCDR_CONNECTION_MODE"):
+            server._resolve_api()
+        return
+    with pytest.raises(fleet.FleetError):
+        fleet.FleetConnection.from_config(client._load_config())

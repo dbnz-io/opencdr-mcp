@@ -1,14 +1,33 @@
 # IAM connections
 
-Use the same secret-free connection file as `opencdr-deploy`:
+## Choose one connection
+
+- **Named Core**. Set `OPENCDR_CORE_NAME` to an adopted IAM Core in the
+  `ocdr` registry. Leave `OPENCDR_CONFIG_FILE` and `OPENCDR_FLEET_NAME` unset.
+  The record must include its original deployment details, endpoint and AWS
+  profile. A source checkout or guided plan alone cannot be used as a name.
+- **Named Fleet**. Set `OPENCDR_CONNECTION_MODE=fleet` and `OPENCDR_FLEET_NAME`
+  to a saved Fleet Manager name. Leave `OPENCDR_CORE_NAME` unset.
+- **Core file**. Set `OPENCDR_CONFIG_FILE` to the IAM connection file
+  below and leave both name selectors unset.
+
+Named connections use `~/.config/opencdr/deployments.json` by default.
+To use another registry, set `OPENCDR_DEPLOY_REGISTRY`. Keep the registry
+private and writable only by its owner. Start with an observer profile.
+
+## Core connection file
+
+Use the same IAM file as `ocdr`. Replace the example endpoint and identity
+with your deployment values. The file refers to a local AWS profile.
+
 
 ```json
 {
   "mode": "core",
   "auth_mode": "iam",
   "url": "https://API_ID.execute-api.us-east-1.amazonaws.com/prod",
-  "aws_profile": "customer-operator",
-  "access": "operator",
+  "aws_profile": "customer-reader",
+  "access": "observer",
   "deployment": {
     "account_id": "123456789012",
     "home_region": "us-east-1",

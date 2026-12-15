@@ -70,6 +70,12 @@ _ANNOTATION_MATRIX = [
     ("opencdr_integrations_put", False, False, True),
     ("opencdr_integrations_preview", False, False, True),
     ("opencdr_status", True, False, True),
+    ("opencdr_notifications_list", True, False, True),
+    ("opencdr_notifications_guide", True, False, True),
+    ("opencdr_releases_list", True, False, True),
+    ("opencdr_detection_packages_catalog", True, False, True),
+    ("opencdr_detection_packages_status", True, False, True),
+    ("opencdr_detection_packages_coverage", True, False, True),
     ("opencdr_rules_list", True, False, True),
     ("opencdr_rules_get", True, False, True),
     ("opencdr_rules_schema", True, False, True),
@@ -119,8 +125,8 @@ def test_tool_annotations(name, read_only, destructive, idempotent):
     assert ann.readOnlyHint is read_only, name
     assert ann.destructiveHint is destructive, name
     assert ann.idempotentHint is idempotent, name
-    # every tool touches the external OpenCDR API
-    assert ann.openWorldHint is True, name
+    local = name in {"opencdr_releases_list", "opencdr_detection_packages_catalog"}
+    assert ann.openWorldHint is (not local), name
 
 
 def test_every_tool_is_classified():
@@ -139,6 +145,10 @@ def test_registered_tools_carry_annotations():
 # ---------------------------------------------------------------------------
 
 _READ_TOOLS = {
+    "opencdr_releases_list",
+    "opencdr_detection_packages_catalog",
+    "opencdr_detection_packages_status",
+    "opencdr_detection_packages_coverage",
     "opencdr_case_extensions",
     "opencdr_configuration_flags",
     "opencdr_configuration_ownership",
@@ -418,3 +428,11 @@ def test_lists_replace_docstring_warns_of_replacement():
 
 def test_old_create_tool_name_is_gone():
     assert not hasattr(server, "opencdr_lists_create")
+
+
+@pytest.mark.parametrize("mode", ["core", "fleet"])
+def test_notification_tools_require_administrator(mode):
+    protected = {"opencdr_notifications_list", "opencdr_notifications_guide"}
+    for profile in ("observer", "operator", "responder", "unknown"):
+        assert protected.isdisjoint(server.allowed_tools(profile, mode))
+    assert protected <= server.allowed_tools("administrator", mode)

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "opencdr-mcp"
-version = "0.3.0"
-description = "MCP management server for OpenCDR Core"
+version = "0.4.0"
+description = "MCP management server for OpenCDR Core and Fleet Manager"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MPL-2.0"
@@ -25,6 +25,7 @@ classifiers = [
   "Topic :: Security",
 ]
 dependencies = [
+  "opencdr-deploy>=0.15.0,<0.16",
   "mcp>=1.28,<2.0.0",
   "requests>=2.32.0,<3.0.0",
   "boto3==1.43.119",

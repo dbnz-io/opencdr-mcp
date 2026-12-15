@@ -1,33 +1,85 @@
 # OpenCDR MCP
 
-The [durable detection feed tool](docs/detection-feed.md) reads signals and
-correlated alerts from IAM-enabled Core 2.1 management contracts, directly or
-through a selected Fleet agent. It does not acknowledge or centrally index them.
+OpenCDR MCP connects your AI client to a standalone Core or to
+[Fleet Manager](https://github.com/dbnz-io/opencdr-fleet-manager) over stdio.
+The server starts in **observer** mode. Core continues operating when MCP is offline.
 
-`opencdr-mcp` exposes the OpenCDR management API as tools for MCP-compatible
-clients. It is an optional client integration: OpenCDR Core detects and responds
-to events without this package.
+**0.4.0 on main** uses the same Python management clients as `ocdr` for IAM
+connections, signed requests and delegated identities. It adds six read-only
+tools for detections, notifications and releases. Older API-key connections
+remain a migration option for existing tools.
 
-The server uses stdio transport. It connects directly to one Core agent, or to an
-optional [Fleet Manager](https://github.com/dbnz-io/opencdr-fleet-manager) for
-multiple accounts. It requires no Core or Fleet Manager source checkout.
+## Start with a saved connection
 
-Version **0.3.0** adds direct Core IAM connections, scoped Fleet management,
-revision-guarded changes and reviewed durable rollouts. Start with the
-[IAM connection guide](docs/iam-connections.md) for the new management model.
-It requires a Core release advertising the IAM management capabilities and
-Fleet Manager **0.2.0+**. Older API-key connections remain a migration option.
+For 0.4.0, use Python 3.11+ and **opencdr-deploy 0.15.x**. Until both packages
+are published, use the [development steps](#development) with the existing
+repositories. A normal PyPI install can still resolve an earlier version.
 
-## Install
+1. Choose **one** connection below. Replace the example name with the name
+   saved in the `ocdr` registry. A guided installation receipt alone is
+   insufficient. For a Core without a registry name, use its
+   [IAM connection file](docs/iam-connections.md).
+2. Sign in to the AWS profile saved for that connection.
+3. Set the environment variables on your MCP client and use `opencdr-mcp`
+   as its stdio command. Restart the client after changing connections.
+
+**Standalone Core** uses one adopted IAM deployment.
 
 ```bash
-pip install opencdr-mcp
+export OPENCDR_CORE_NAME=core-prod
+export OPENCDR_MCP_PROFILE=observer
 ```
 
-For isolated command-line installation, `pipx` is also supported:
+**Fleet Manager** uses one manager. Choose the agent separately for each Core query.
 
 ```bash
-pipx install opencdr-mcp
+export OPENCDR_CONNECTION_MODE=fleet
+export OPENCDR_FLEET_NAME=security-prod
+export OPENCDR_MCP_PROFILE=observer
+```
+
+## What you can ask
+
+| Ask your client | MCP tool | What you get |
+|---|---|---|
+| Which packages are in my Core release? | `opencdr_detection_packages_catalog` | Package defaults, source requirements and optional rule details from a verified local release |
+| Which rules are enabled here? | `opencdr_detection_packages_status` | Live inventory, reference matches and evaluator evidence for one Core |
+| Which rules need attention? | `opencdr_detection_packages_coverage` | Up to 50 rules per page with source samples and activation evidence |
+| Which alerts go to Slack or Discord? | `opencdr_notifications_list` | Redacted destinations, filters and recent outcomes for the selected service |
+| How do I change or test a destination? | `opencdr_notifications_guide` | Availability checks and the interactive `ocdr` command |
+| Which releases have I synchronized? | `opencdr_releases_list` | Versions and digests in the verified local official catalogue |
+
+**Detection checks** use an explicit `agent_id` through Fleet. They recheck
+the registration and Core identity. For a standalone Core omit `agent_id`.
+A rule stored on Core may still be waiting for the evaluator to load it.
+An event sample does not prove alert delivery. Central Fleet routing is checked
+separately. Use the [detection feed](docs/detection-feed.md) for actual alerts.
+
+**Notification checks** require both the administrator MCP profile and direct
+IAM administrator access to the selected service. Fleet mode reads the central
+settings. Standalone mode reads that Core. Keep webhook URLs and tokens out of
+chat. Enter them in the terminal, verify the target there and approve each
+change or real test send there. Use `ocdr notifications resume` to check the
+original request if its result is uncertain.
+
+**Release checks** are offline. Package comparisons use the signed active
+release set or a locally cached Core release verified against the official
+catalogue. To pin a specific reference, set both `OPENCDR_CORE_RELEASE_DIR`
+and `OPENCDR_CORE_RELEASE_SHA256` (the independently trusted SHA-256 digest
+of `release.json`). Without a verified reference, live inventory can still
+be read and package matches remain unknown. To refresh the official catalogue
+with a signer-enabled build, run `ocdr release sync --official` in the terminal.
+An absent signer, expired catalogue or invalid signature never produces a
+verified release list.
+
+## Install from PyPI
+
+Once both versions are available, run these commands in the same environment.
+
+```bash
+python -m pip install "opencdr-deploy>=0.15,<0.16"
+ocdr mcp install --version 0.4.0
+ocdr mcp status
 ```
 
 ## Connect through Fleet Manager
@@ -38,11 +90,11 @@ Core remains authoritative for each agent's configuration and response execution
 
 ### Reuse an OpenCDR Deploy connection
 
-First connect the deployed manager with OpenCDR Deploy 0.6.0+:
+If you have not saved the manager yet, run this in your terminal.
 
 ```bash
 aws sso login --profile security-admin
-opencdr-deploy fleet connect security-prod \
+ocdr fleet connect security-prod \
   --url https://FLEET_API_ID.execute-api.us-east-1.amazonaws.com/prod \
   --profile security-admin --security-account-id 111111111111 \
   --region us-east-1 --stage prod
@@ -60,7 +112,8 @@ opencdr-mcp
 
 The MCP reads only the chosen fleet entry from
 `~/.config/opencdr/deployments.json`. Set `OPENCDR_DEPLOY_REGISTRY` if you used a
-custom CLI registry. The CLI package is not needed at MCP runtime. For a restricted
+custom CLI registry. Keep the registry private. The saved account, Region,
+stage and API URL must agree with any supplied overrides. For a restricted
 MCP identity, set `OPENCDR_FLEET_AWS_PROFILE` to your dedicated reader/operator AWS
 profile instead of inheriting the administrative deployment profile. AWS IAM and
 Core's management permissions enforce access; MCP profiles reduce tool exposure.
@@ -112,7 +165,7 @@ the MCP never falls back to a direct Core connection.
 
 1. Call `opencdr_fleet_status` to verify the manager connection.
 2. Call `opencdr_fleet_agents_list`; follow `next_token` for every account.
-3. Use the returned `agent_id` in any existing Core tool. Examples:
+3. Use the returned `agent_id` for agent-specific Core tools.
 
 ```json
 {"tool": "opencdr_rules_list", "arguments": {"agent_id": "member-prod", "kind": "signal"}}
@@ -122,10 +175,9 @@ the MCP never falls back to a direct Core connection.
 {"tool": "opencdr_settings_get", "arguments": {"agent_id": "member-prod", "setting_id": "global"}}
 ```
 
-Every existing Core tool accepts `agent_id`: rules, lists, signals, logs,
-notifications, integrations/jobs, responder roles and response actions. It is
-required in fleet mode and must be omitted for direct Core mode. Different
-concurrent calls keep their own agent identity and credentials.
+Agent-specific tools require `agent_id` in Fleet mode. Central Fleet tools and
+local catalogues work without an agent. Concurrent calls keep their own
+agent identity and credentials.
 
 ### Fleet tools and profiles
 
@@ -160,7 +212,7 @@ Fleet-specific tools:
 - `opencdr_fleet_request`: administrator-only complete Fleet Manager API access.
 
 Agent credentials are prepared outside the MCP with
-`opencdr-deploy fleet agents register --core-profile ...`, `fleet agents bootstrap`
+`ocdr fleet agents register --core-profile ...`, `fleet agents bootstrap`
 or hidden-input `fleet agents credentials`. MCP registration tools accept no API
 keys. Infrastructure deployment, reviewed artifacts and retained-table recovery
 use OpenCDR Deploy's fleet commands.
@@ -173,7 +225,11 @@ not used as write authorization.
 
 ## Configure direct Core access
 
-Set the deployed API endpoint and a scoped API key:
+For direct IAM access, use a named Core or the [IAM connection guide](docs/iam-connections.md).
+
+### Legacy API-key connections
+
+Older installations can use a scoped API key for existing API-key tools.
 
 ```bash
 export OPENCDR_API_URL="https://example.execute-api.us-east-2.amazonaws.com/dev"
@@ -199,9 +255,9 @@ OpenCDR deployments store a dedicated MCP key in SSM at
 `/opencdr-<stage>/api-url`. Consult the OpenCDR Core deployment documentation
 for retrieval and key-rotation instructions.
 
-## Register
+## Register a legacy connection
 
-Claude Code example:
+This example registers a legacy connection in Claude Code.
 
 ```bash
 claude mcp add opencdr \
@@ -225,12 +281,11 @@ opencdr-mcp
 | `observer` | Read status, rules, lists, signals, logs, settings, integrations, IR roles and IR actions |
 | `operator` | Observer operations plus rule/list, integration and settings changes |
 | `responder` | Operator operations plus IR-role changes and IR-action rollback |
-| `administrator` | Responder operations plus fleet registry/admin tools when fleet mode is active |
+| `administrator` | Responder operations plus maintenance, notification checks and Fleet administration in Fleet mode |
 
-`observer` is the default. Profiles only reduce which tools an MCP client can
-discover; they are not the authorization boundary. The OpenCDR API enforces the
-key scopes in direct mode. In fleet mode, Fleet Manager IAM and the scoped Core
-keys enforce access. Pair each profile with the least permissions its work needs.
+`observer` is the default. Profiles limit the tools exposed to the MCP client.
+The API enforces IAM permissions or legacy key scopes. Use the least privilege
+required for each profile.
 
 ## Tool groups
 
@@ -272,10 +327,13 @@ authorization or a customer's independent direct access.
 
 ## Development
 
+From this repository, use the existing `opencdr-deploy` checkout beside it.
+The editable install keeps the CLI and MCP on the same Python code.
+
 ```bash
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install -e '.[dev]'
+python -m pip install -e ../opencdr-deploy -e '.[dev]'
 ruff check .
 pytest
 python -m build
@@ -284,6 +342,8 @@ python -m twine check dist/*
 
 ## Releases
 
+Publish the compatible `opencdr-deploy` version first. CI tests a pinned public
+source revision while the release workflow resolves dependencies from PyPI.
 GitHub releases publish to PyPI through trusted publishing. The release tag must
 exactly match `v<project.version>`, for example `v0.2.0`. The `pypi` GitHub
 environment and the PyPI trusted publisher must be configured before publishing

@@ -1,46 +1,56 @@
-"""Request-scoped IAM/SigV4 routing for the optional Fleet Manager connection."""
+"""Request-scoped MCP routing through the Deploy IAM clients."""
 
 from __future__ import annotations
 
-import json
 import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from http.client import HTTPException
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, urlencode
 
-import boto3
-import requests
-from botocore.auth import SigV4Auth
-from botocore.awsrequest import AWSRequest
-from botocore.exceptions import BotoCoreError
+from botocore.exceptions import BotoCoreError, ClientError
+from opencdr_deploy import fleet_api, fleet_manager
+from opencdr_deploy.fleet_api import FleetManagerError as FleetError
+from opencdr_deploy.fleet_api import agent_id as agent_identifier
 
-
-class FleetError(RuntimeError):
-    """Fleet routing/configuration failed; never fall back to direct Core."""
-
-
-def agent_identifier(value: str) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", value):
-        raise FleetError("agent_id must be 1–63 lowercase letters, digits or hyphens")
-    return value
+from . import registry
+from .delegation import delegated_request
 
 
 def relative_path(path: str, prefix: str = "/v1/") -> str:
-    parsed = urlsplit(path)
-    decoded = unquote(unquote(parsed.path))
-    if (
-        not path.startswith(prefix)
-        or parsed.scheme
-        or parsed.netloc
-        or parsed.fragment
-        or "\\" in decoded
-        or any(part in {".", ".."} for part in decoded.split("/"))
-        or any(ord(char) < 32 for char in path)
-    ):
-        raise FleetError(f"Use a relative {prefix} path without traversal or a fragment")
-    return path
+    if not isinstance(path, str) or path.startswith("//"):
+        raise FleetError("Use a relative path")
+    try:
+        return fleet_api.relative_path(path, prefix)
+    except ValueError as error:
+        raise FleetError("Invalid relative path") from error
+
+
+def request_path(path: str, params, prefix: str) -> str:
+    """Combine params before Deploy signs or delegates the complete operation."""
+    relative_path(path, prefix)
+    if params:
+        pairs = params.items() if isinstance(params, dict) else params
+        query = urlencode([(key, value) for key, value in pairs if value is not None], doseq=True)
+        if query:
+            path += ("&" if "?" in path else "?") + query
+    return quote(path, safe="/%:@!$&'()*+,;=?~[]")
+
+
+@contextmanager
+def iam_errors(method="GET"):
+    """Keep AWS diagnostics private and never replay interrupted MCP writes."""
+    try:
+        yield
+    except (BotoCoreError, ClientError) as error:
+        raise FleetError("AWS authentication failed. Check your profile and SSO login.") from error
+    except (HTTPException, OSError) as error:
+        message = "IAM request interrupted."
+        if method != "GET":
+            message += " Write outcome is unknown. Check the original operation before retrying."
+        raise FleetError(message) from error
 
 
 @dataclass(frozen=True)
@@ -58,22 +68,23 @@ class FleetConnection:
         values = config.get("fleet", {})
         if not isinstance(values, dict):
             raise FleetError("fleet must be a JSON object")
-        name = os.getenv("OPENCDR_FLEET_NAME") or values.get("name")
-        if name:
-            path = Path(
-                os.getenv("OPENCDR_DEPLOY_REGISTRY")
-                or values.get("registry")
-                or "~/.config/opencdr/deployments.json"
-            ).expanduser()
+        name = os.getenv("OPENCDR_FLEET_NAME", values.get("name"))
+        entry = None
+        if "OPENCDR_FLEET_NAME" in os.environ or "name" in values:
             try:
-                stored = json.loads(path.read_text())
-                entry = stored["fleet_managers"][name]
-                if stored.get("version") != 1 or not isinstance(entry, dict):
-                    raise ValueError("Unsupported fleet registry")
-            except (OSError, ValueError, KeyError, TypeError) as error:
+                if not isinstance(name, str) or not name or values.get("name", name) != name:
+                    raise ValueError
+                _, saved = registry.load(values.get("registry"))
+                entry = fleet_manager.selected(saved, name)
+                if not entry.get("api_url") or (
+                    "identity" in entry
+                    and values.get("identity", entry["identity"]) != entry["identity"]
+                ):
+                    raise ValueError
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                 raise FleetError(
-                    "Cannot read the named fleet connection; run opencdr-deploy fleet connect"
-                ) from error
+                    "Cannot read the named fleet connection. Run ocdr fleet connect."
+                ) from None
             values = {**entry, **values}
 
         def value(env, *fields):
@@ -89,166 +100,69 @@ class FleetConnection:
             identity=values.get("identity"),
         )
         connection.validate()
+        if entry and (
+            connection.url.rstrip("/") != entry["api_url"].rstrip("/")
+            or connection.security_account_id != entry["security_account_id"]
+            or connection.region != entry["region"]
+            or connection.stage != entry["stage"]
+        ):
+            raise FleetError("Fleet overrides conflict with the saved manager identity.")
         return connection
 
     def validate(self):
-        if self.access not in {"", "observer", "triage", "operator", "responder", "administrator"}:
-            raise FleetError("Invalid Fleet management access")
         if not all(
             isinstance(value, str) for key, value in vars(self).items() if key != "identity"
         ):
             raise FleetError("Fleet URL, profile, account, region and stage must be strings")
-        from .delegation import delegated_request
-
+        if self.access not in {"", "observer", "triage", "operator", "responder", "administrator"}:
+            raise FleetError("Invalid Fleet management access")
         try:
             delegated_request("GET", "/v1/status", None, self.identity, {}, prefix="/v1")
         except ValueError as error:
             raise FleetError(str(error)) from error
-        if not re.fullmatch(r"\d{12}", self.security_account_id):
+        if not re.fullmatch(r"[0-9]{12}", self.security_account_id):
             raise FleetError("Set the expected fleet security_account_id (12 digits)")
-        if not self.aws_profile or not isinstance(self.aws_profile, str):
-            raise FleetError("Set a named fleet aws_profile; no AWS keys are stored by MCP")
-        if not re.fullmatch(r"[a-z]{2}-[a-z]+-\d", self.region):
+        if not self.aws_profile.strip():
+            raise FleetError("Set a named AWS profile. MCP does not store AWS keys.")
+        if not fleet_manager.REGION.fullmatch(self.region):
             raise FleetError("Set the fleet AWS region")
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", self.stage):
+        if not fleet_manager.STAGE.fullmatch(self.stage):
             raise FleetError("Set the fleet stage")
-        try:
-            url = urlsplit(self.url)
-            valid = (
-                url.scheme == "https"
-                and not url.username
-                and not url.password
-                and not url.port
-                and not url.query
-                and not url.fragment
-                and url.path.rstrip("/") == f"/{self.stage}"
-                and re.fullmatch(
-                    rf"[a-z0-9]+\.execute-api\.{re.escape(self.region)}\.amazonaws\.com",
-                    url.hostname or "",
-                )
-            )
-        except (ValueError, TypeError):
-            valid = False
-        if not valid:
-            raise FleetError("Use the regional HTTPS FleetManagerApiUrl, including its stage")
+        fleet_api.endpoint(self.url, self.region, self.stage)
 
 
-class FleetClient:
+class FleetClient(fleet_api.FleetAPI):
+    """Keep the selected Fleet and verification state within one MCP tool call."""
+
     def __init__(self, connection: FleetConnection):
         connection.validate()
         self.connection = connection
-        self._session = None
         self._verified = False
-        self.base_url = connection.url.rstrip("/")
-        if connection.access:
-            self.base_url += "/management/" + connection.access
-        self.path_prefix = "/v1/"
+        config = {
+            "api_url": connection.url,
+            "aws_profile": connection.aws_profile,
+            "security_account_id": connection.security_account_id,
+            "region": connection.region,
+            "stage": connection.stage,
+            "access": connection.access,
+            "identity": dict(connection.identity) if connection.identity else None,
+        }
+        with iam_errors():
+            super().__init__(config)
 
-    def request(self, method: str, path: str, *, json_body=None, params=None):
-        relative_path(path, self.path_prefix)
-        if method not in {"GET", "POST", "PUT", "DELETE"}:
-            raise FleetError("Unsupported fleet HTTP method")
-        if method == "GET" and json_body is not None:
-            raise FleetError("GET requests cannot contain a body")
-        payload = (
-            json.dumps(json_body, separators=(",", ":")).encode() if json_body is not None else None
-        )
-        if payload is not None and len(payload) > 2_000_000:
-            raise FleetError("Fleet request exceeds 2 MB")
-        try:
-            if self._session is None:
-                self._session = boto3.Session(
-                    profile_name=self.connection.aws_profile, region_name=self.connection.region
-                )
-            credentials = self._session.get_credentials()
-            if credentials is None:
-                raise FleetError("AWS credentials unavailable; sign in to the saved AWS profile")
-            prepared = requests.Request(method, self.base_url + path, params=params).prepare()
-            if self.connection.identity is not None:
-                from .delegation import delegated_request
-
-                query = urlsplit(prepared.url).query
-                relative = urlsplit(path).path + ("?" + query if query else "")
-                try:
-                    method, path, json_body = delegated_request(
-                        method,
-                        relative,
-                        json_body,
-                        self.connection.identity,
-                        {
-                            "account_id": self.connection.security_account_id,
-                            "home_region": self.connection.region,
-                            "stage": self.connection.stage,
-                        },
-                        prefix=self.path_prefix.rstrip("/"),
-                    )
-                except ValueError as error:
-                    raise FleetError(str(error)) from error
-                prepared = requests.Request(method, self.base_url + path).prepare()
-                payload = (
-                    json.dumps(json_body, separators=(",", ":")).encode()
-                    if json_body is not None
-                    else None
-                )
-            if payload is not None and len(payload) > 2_000_000:
-                raise FleetError("Fleet request exceeds 2 MB including identity assertion")
-            signed = AWSRequest(
-                method=method,
-                url=prepared.url,
-                data=payload,
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-            )
-            SigV4Auth(
-                credentials.get_frozen_credentials(), "execute-api", self.connection.region
-            ).add_auth(signed)
-            with requests.request(
-                method,
-                prepared.url,
-                headers=dict(signed.headers),
-                data=payload,
-                timeout=(5, 30),
-                allow_redirects=False,
-                stream=True,
-            ) as response:
-                content, size = [], 0
-                for chunk in response.iter_content(64 * 1024):
-                    size += len(chunk)
-                    if size > 4_000_000:
-                        raise FleetError("Fleet response exceeds 4 MB; use narrower pagination")
-                    content.append(chunk)
-                raw = b"".join(content)
-                try:
-                    body = json.loads(raw) if raw else None
-                except (ValueError, UnicodeError) as error:
-                    raise FleetError("Fleet Manager returned invalid JSON") from error
-                return response.status_code, body
-        except BotoCoreError as error:
-            raise FleetError(
-                "AWS authentication failed; check the fleet AWS profile and SSO login"
-            ) from error
-        except requests.RequestException as error:
-            message = "Fleet Manager is unavailable"
-            if method != "GET":
-                message += "; write outcome is unknown. Inspect agent state before retrying"
-            raise FleetError(message) from error
+    def request(self, method: str, path: str, body=None, *, json_body=None, params=None):
+        # Deploy passes body positionally. Existing MCP callers use json_body.
+        if body is not None and json_body is not None:
+            raise FleetError("Provide a single request body")
+        path = request_path(path, params, "/v1/")
+        with iam_errors(method):
+            return super().request(method, path, body if body is not None else json_body)
 
     def verify(self):
-        status, body = self.request("GET", "/v1/status")
-        identity = body.get("deployment") if isinstance(body, dict) else None
-        if (
-            status != 200
-            or not isinstance(identity, dict)
-            or body.get("product") != "OpenCDR Fleet Manager"
-            or not re.fullmatch(r"1\.\d+\.\d+", str(body.get("fleet_contract_version", "")))
-            or identity.get("account_id") != self.connection.security_account_id
-            or identity.get("home_region") != self.connection.region
-            or identity.get("stage") != self.connection.stage
-        ):
-            raise FleetError(
-                "Fleet identity, contract or access does not match the configured connection"
-            )
+        self._verified = False
+        report = super().verify()
         self._verified = True
-        return body
+        return report
 
     def verified_request(self, method: str, path: str, *, json_body=None, params=None):
         if not self._verified:
@@ -280,6 +194,11 @@ class FleetTarget:
             or not isinstance(result.get("attempted"), bool)
         ):
             raise FleetError("Fleet Manager returned an invalid agent response")
-        if not result["attempted"] or result.get("outcome") or result.get("error_code"):
-            raise FleetError("Fleet forwarding failed: " + json.dumps(result, default=str))
+        if not result["attempted"] or any(
+            result.get(key) for key in ("outcome", "error_code", "body_omitted")
+        ):
+            message = "Fleet forwarding failed"
+            if method != "GET" and result["attempted"]:
+                message += ". Write outcome is unknown. Check the agent before retrying."
+            raise FleetError(message)
         return status, result.get("body")

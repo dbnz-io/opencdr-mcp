@@ -10,27 +10,87 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
+from . import registry
 from .core import CoreTarget
 from .fleet import FleetTarget
 
 
 def _config_file() -> Path:
     configured = os.getenv("OPENCDR_CONFIG_FILE")
-    if configured:
+    if configured is not None:
+        if not configured.strip():
+            raise ValueError("Set OPENCDR_CONFIG_FILE to a connection file or unset it.")
         return Path(configured).expanduser()
     return Path.home() / ".config" / "opencdr" / "mcp.json"
 
 
-def _load_config() -> dict[str, Any]:
-    path = _config_file()
-    if not path.exists():
-        return {}
+def _named_core(name: str) -> dict[str, Any]:
+    """Open only the operator-selected adopted IAM Core. Never discover an admin."""
+    from opencdr_deploy import cli, installation_inventory
+
+    from .delegation import delegated_request
+
+    if (
+        "OPENCDR_CONFIG_FILE" in os.environ
+        or os.getenv("OPENCDR_FLEET_NAME")
+        or os.getenv("OPENCDR_CONNECTION_MODE", "core") != "core"
+    ):
+        raise ValueError(
+            "Use OPENCDR_CORE_NAME only in Core mode, without OPENCDR_CONFIG_FILE "
+            "or OPENCDR_FLEET_NAME."
+        )
     try:
-        value = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Cannot read OpenCDR configuration {path}: {exc}") from exc
+        cli.require_name(name)
+        path, saved = registry.load()
+        # Reject source-only records before validation could inspect a local checkout.
+        row = saved["deployments"][name]
+        if not isinstance(row, dict) or "prebuilt" not in row:
+            raise ValueError
+        installation_inventory._named(path, "core", name, row)
+        deployment = cli.require_deployment(saved, name)
+        config = cli.prebuilt_core_connection(deployment)
+        if "identity" in deployment:
+            identity = deployment["identity"]
+            if not isinstance(identity, dict):
+                raise ValueError
+            delegated_request("GET", "/status", None, identity, config["deployment"])
+            config["identity"] = identity
+        return {"mode": "core", "auth_mode": "iam", **config}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        raise ValueError(
+            "Cannot verify the named Core. Set OPENCDR_CORE_NAME to an adopted IAM "
+            "Core in the ocdr registry or use an explicit IAM connection file instead."
+        ) from None
+
+
+def _load_config() -> dict[str, Any]:
+    if "OPENCDR_CORE_NAME" in os.environ:
+        return _named_core(os.environ["OPENCDR_CORE_NAME"])
+    from opencdr_deploy.stackset_deploy import unique_fields
+
+    path = _config_file()
+    try:
+        value = json.loads(path.read_text(), object_pairs_hook=unique_fields)
+    except FileNotFoundError:
+        if os.getenv("OPENCDR_CONFIG_FILE") or path.is_symlink():
+            raise ValueError("Cannot find the configured OpenCDR connection file.") from None
+        return {}
+    except (OSError, ValueError, RuntimeError):
+        raise ValueError("Cannot read the OpenCDR connection file.") from None
     if not isinstance(value, dict):
-        raise ValueError(f"OpenCDR configuration {path} must contain a JSON object")
+        raise ValueError("OpenCDR configuration must be a JSON object")
+    # A receipt or misspelled IAM setting must never authorize using an ambient API key.
+    if "auth_mode" in value and value["auth_mode"] not in ("iam", "legacy-api-key", "api_key"):
+        raise ValueError("Unknown OpenCDR auth_mode. Use iam or legacy-api-key.")
+    if value.get("auth_mode") != "iam" and {"aws_profile", "identity", "access"} & value.keys():
+        raise ValueError("IAM connection fields require auth_mode=iam.")
+    if {"schema", "roleArn", "deployments", "plan_sha256"} & value.keys():
+        raise ValueError("Use a connection file instead of a deployment receipt or registry.")
+    if value.get("mode") != "fleet" and connection_mode(value) == "core":
+        if not any(isinstance(value.get(k), str) and value[k].strip() for k in ("url", "key")):
+            raise ValueError("Expected an OpenCDR Core connection file.")
+        if value.get("auth_mode") == "iam" and not value.get("url"):
+            raise ValueError("The IAM Core connection requires a URL.")
     return value
 
 
@@ -94,9 +154,15 @@ def _fetch_existing_settings(url: str, key: str, setting_id: str) -> tuple[dict,
 
 
 def connection_mode(config: dict[str, Any] | None = None) -> str:
-    config = _load_config() if config is None else config
-    mode = os.getenv("OPENCDR_CONNECTION_MODE") or config.get("mode", "core")
-    if mode not in {"core", "fleet"}:
+    # Tool discovery may select an explicit mode before a connection is available.
+    # Operations resolve the full configuration separately before sending anything.
+    mode = os.getenv("OPENCDR_CONNECTION_MODE")
+    if not mode:
+        config = _load_config() if config is None else config
+        mode = config.get("mode", "core")
+    if mode == "core" and "OPENCDR_FLEET_NAME" in os.environ:
+        raise ValueError("Use OPENCDR_CONNECTION_MODE=fleet with OPENCDR_FLEET_NAME.")
+    if mode not in ("core", "fleet"):
         raise ValueError("OPENCDR_CONNECTION_MODE/mode must be core or fleet")
     return mode
 

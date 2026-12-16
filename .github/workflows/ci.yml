@@ -12,7 +12,7 @@ permissions:
 # Test the exact public ocdr source until the SDK is on PyPI.
 # The publication workflow always resolves the declared dependency from PyPI.
 env:
-  OCDR_SDK: "opencdr-deploy @ https://github.com/dbnz-io/opencdr-deploy/archive/47a35b49a8dbb540376dc539eebe6f0c4194a5e8.tar.gz#sha256=010c2de9ef1be8d8ec4b9ac0c29f3b068304ce5764131f0fecab0e208926e029"
+  OCDR_SDK: "opencdr-deploy @ git+https://github.com/opencdr-io/ocdr.git@b79a4a31144e48f201d64c0fcd485479acae535d"
 
 jobs:
   test:

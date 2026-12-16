@@ -222,7 +222,8 @@ def test_bad_explicit_configuration_does_not_fall_back(invalid, release, monkeyp
     assert str(tmp_path) not in json.dumps(ref)
 
 
-def test_official_cache_checks_current_signature_and_exact_head(tmp_path, monkeypatch):
+@pytest.mark.parametrize("owner", ["dbnz-io", "opencdr-io"])
+def test_official_cache_checks_current_signature_and_exact_head(tmp_path, monkeypatch, owner):
     home = tmp_path / ".config" / "opencdr"
     cache = home / "official-releases"
     cache.mkdir(parents=True)
@@ -232,7 +233,7 @@ def test_official_cache_checks_current_signature_and_exact_head(tmp_path, monkey
     for name in ("runtime.zip", "template.json", "release.json"):
         (tmp_path / name).rename(root / name)
     entry = {
-        "url": "https://github.com/dbnz-io/opencdr/releases/download/v1.4.0/release.json",
+        "url": f"https://github.com/{owner}/opencdr/releases/download/v1.4.0/release.json",
         "manifest_sha256": pin,
     }
     verified = Mock(return_value={"releases": {"core": [entry]}})

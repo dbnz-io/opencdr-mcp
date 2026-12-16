@@ -1,7 +1,7 @@
 # Security policy
 
 Please do not disclose vulnerabilities in a public issue. Report them through
-GitHub's private vulnerability reporting for `dbnz-io/opencdr-mcp`, or contact
+GitHub's private vulnerability reporting for `opencdr-io/opencdr-mcp`, or contact
 the repository maintainers privately if that feature is unavailable.
 
 The MCP capability profile is defense in depth, not authentication. OpenCDR API

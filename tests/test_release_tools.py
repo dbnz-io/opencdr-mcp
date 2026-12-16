@@ -31,8 +31,8 @@ def test_missing_signer_and_empty_cache_are_distinct(cache):
     assert not cache.exists()
 
 
-@pytest.fixture
-def verified(cache):
+@pytest.fixture(params=["dbnz-io", "opencdr-io"])
+def verified(cache, request):
     keygen = shutil.which("ssh-keygen")
     if not keygen:
         pytest.skip("OpenSSH signing tools unavailable")
@@ -51,7 +51,10 @@ def verified(cache):
             "releases": {
                 part: [
                     {
-                        "url": f"https://github.com/dbnz-io/{product}/releases/download/v1.0.0/release.json",
+                        "url": (
+                            f"https://github.com/{request.param}/{product}/releases/"
+                            "download/v1.0.0/release.json"
+                        ),
                         "manifest_sha256": character * 64,
                     }
                 ]

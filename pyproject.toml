@@ -40,9 +40,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/dbnz-io/opencdr-mcp"
-Repository = "https://github.com/dbnz-io/opencdr-mcp"
-Issues = "https://github.com/dbnz-io/opencdr-mcp/issues"
+Homepage = "https://github.com/opencdr-io/opencdr-mcp"
+Repository = "https://github.com/opencdr-io/opencdr-mcp"
+Issues = "https://github.com/opencdr-io/opencdr-mcp/issues"
 
 [project.scripts]
 opencdr-mcp = "opencdr_mcp.server:main"
